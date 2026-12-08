@@ -1,0 +1,667 @@
+use std::collections::{BTreeMap, BTreeSet};
+use std::ffi::CString;
+use std::fs;
+use std::os::unix::ffi::OsStrExt;
+use std::os::unix::fs::PermissionsExt;
+use std::path::{Path, PathBuf};
+use std::process::Command;
+
+use anyhow::{Context, Result};
+use serde::{Deserialize, Serialize};
+
+pub const MANAGED_BEGIN: &str = "# BEGIN conchy-snap-boot";
+pub const MANAGED_END: &str = "# END conchy-snap-boot";
+pub const DEFAULT_MAX_ENTRIES: usize = 12;
+pub const DEFAULT_MIN_FREE_BYTES: u64 = 64 * 1024 * 1024;
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SnapshotEntry {
+    pub id: u64,
+    pub snap_type: String,
+    pub date: String,
+    pub description: String,
+    pub subvol_path: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SnapshotBootStatus {
+    pub is_snapshot_boot: bool,
+    pub snapshot_id: Option<u64>,
+    pub subvolume: Option<String>,
+    pub overlay: bool,
+    pub description: Option<String>,
+    pub date: Option<String>,
+}
+
+#[derive(Debug, Clone)]
+pub struct SyncConfig {
+    pub root: PathBuf,
+    pub esp: PathBuf,
+    pub limine_conf: PathBuf,
+    pub max_entries: usize,
+    pub min_free_bytes: u64,
+    pub boot_prefix: String,
+    pub dry_run: bool,
+    pub snapshots_override: Option<Vec<SnapshotEntry>>,
+    pub available_space_override: Option<u64>,
+}
+
+impl SyncConfig {
+    pub fn system_default() -> Self {
+        Self {
+            root: PathBuf::from("/"),
+            esp: PathBuf::from("/boot"),
+            limine_conf: PathBuf::from("/boot/limine.conf"),
+            max_entries: DEFAULT_MAX_ENTRIES,
+            min_free_bytes: DEFAULT_MIN_FREE_BYTES,
+            boot_prefix: "boot():".to_string(),
+            dry_run: false,
+            snapshots_override: None,
+            available_space_override: None,
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SyncReport {
+    pub added_entries: Vec<u64>,
+    pub skipped_for_space: Vec<u64>,
+    pub pruned_kernels: Vec<String>,
+    pub active_kernels: Vec<String>,
+    pub free_bytes_after: u64,
+    pub changed: bool,
+}
+
+#[derive(Debug, Clone)]
+struct KernelPair {
+    kver: String,
+    vmlinuz: PathBuf,
+    initramfs: PathBuf,
+}
+
+#[derive(Debug, Deserialize)]
+struct SnapperJsonRoot {
+    #[serde(default)]
+    root: Vec<SnapperJsonEntry>,
+}
+
+#[derive(Debug, Deserialize)]
+struct SnapperJsonEntry {
+    number: u64,
+    #[serde(rename = "type", default)]
+    snap_type: String,
+    #[serde(default)]
+    date: String,
+    #[serde(default)]
+    description: String,
+}
+
+/// Discovers snapper root snapshots via `snapper --jsonout` on `/` or `/.snapshots/*/info.xml`.
+pub fn discover_snapshots(root: &Path) -> Result<Vec<SnapshotEntry>> {
+    if root.as_os_str() == "/"
+        && let Ok(out) = Command::new("snapper")
+            .args(["--no-dbus", "-c", "root", "--jsonout", "list"])
+            .output()
+        && out.status.success()
+        && let Ok(parsed) = serde_json::from_slice::<SnapperJsonRoot>(&out.stdout)
+    {
+        let mut entries: Vec<SnapshotEntry> = parsed
+            .root
+            .into_iter()
+            .filter(|e| e.number > 0)
+            .map(|e| SnapshotEntry {
+                id: e.number,
+                snap_type: if e.snap_type.is_empty() {
+                    "single".into()
+                } else {
+                    e.snap_type
+                },
+                date: e.date,
+                description: e.description,
+                subvol_path: format!("@snapshots/{}/snapshot", e.number),
+            })
+            .collect();
+        entries.sort_by_key(|a| std::cmp::Reverse(a.id));
+        return Ok(entries);
+    }
+
+    let snaps_dir = root.join(".snapshots");
+    if !snaps_dir.exists() {
+        return Ok(Vec::new());
+    }
+
+    let mut entries = Vec::new();
+    for entry in fs::read_dir(&snaps_dir)
+        .with_context(|| format!("failed to read {}", snaps_dir.display()))?
+    {
+        let entry = entry?;
+        let name = entry.file_name();
+        let Some(name_str) = name.to_str() else {
+            continue;
+        };
+        let Ok(id) = name_str.parse::<u64>() else {
+            continue;
+        };
+        if id == 0 {
+            continue;
+        }
+        let info_path = entry.path().join("info.xml");
+        let snapshot_subvol = entry.path().join("snapshot");
+        if !info_path.exists() || !snapshot_subvol.is_dir() {
+            continue;
+        }
+        let xml = fs::read_to_string(&info_path)
+            .with_context(|| format!("failed to read {}", info_path.display()))?;
+        let snap_type = extract_xml_tag(&xml, "type").unwrap_or_else(|| "single".into());
+        let date = extract_xml_tag(&xml, "date").unwrap_or_default();
+        let description = extract_xml_tag(&xml, "description").unwrap_or_default();
+        entries.push(SnapshotEntry {
+            id,
+            snap_type,
+            date,
+            description,
+            subvol_path: format!("@snapshots/{id}/snapshot"),
+        });
+    }
+    entries.sort_by_key(|a| std::cmp::Reverse(a.id));
+    Ok(entries)
+}
+
+fn extract_xml_tag(xml: &str, tag: &str) -> Option<String> {
+    let open = format!("<{tag}>");
+    let close = format!("</{tag}>");
+    let start = xml.find(&open)? + open.len();
+    let end = xml[start..].find(&close)? + start;
+    Some(xml[start..end].trim().to_string())
+}
+
+/// Strips the managed block from `limine.conf` and returns `(user_content, existing_managed)`.
+pub fn split_managed_block(content: &str) -> (String, Option<String>) {
+    let Some(begin) = content.find(MANAGED_BEGIN) else {
+        return (content.to_string(), None);
+    };
+    let after_begin = &content[begin..];
+    let Some(end_rel) = after_begin.find(MANAGED_END) else {
+        return (content.to_string(), None);
+    };
+    let end = begin + end_rel + MANAGED_END.len();
+    let managed = content[begin..end].to_string();
+    let mut user = String::new();
+    user.push_str(content[..begin].trim_end());
+    let tail = content[end..].trim_start_matches(['\r', '\n']);
+    if !tail.is_empty() {
+        if !user.is_empty() {
+            user.push('\n');
+        }
+        user.push_str(tail);
+    }
+    (user, Some(managed))
+}
+
+/// Extracts the base kernel command line from user `limine.conf` entries, stripping subvol/overlay flags.
+pub fn extract_base_cmdline(user_limine: &str) -> String {
+    for line in user_limine.lines() {
+        let trimmed = line.trim();
+        if let Some(rest) = trimmed.strip_prefix("cmdline:") {
+            return sanitize_base_cmdline(rest);
+        }
+    }
+    if let Ok(proc_cmd) = fs::read_to_string("/proc/cmdline") {
+        let sanitized = sanitize_base_cmdline(&proc_cmd);
+        if !sanitized.is_empty() {
+            return sanitized;
+        }
+    }
+    "quiet".to_string()
+}
+
+fn sanitize_base_cmdline(raw: &str) -> String {
+    raw.split_whitespace()
+        .filter(|tok| {
+            !tok.starts_with("rootflags=subvol=")
+                && !tok.starts_with("rd.overlay=")
+                && !tok.starts_with("BOOT_IMAGE=")
+        })
+        .collect::<Vec<_>>()
+        .join(" ")
+}
+
+fn scan_boot_kernels(boot_dir: &Path) -> BTreeMap<String, KernelPair> {
+    let mut map = BTreeMap::new();
+    let Ok(entries) = fs::read_dir(boot_dir) else {
+        return map;
+    };
+    for entry in entries.flatten() {
+        let fname = entry.file_name();
+        let Some(name) = fname.to_str() else {
+            continue;
+        };
+        let Some(kver) = name.strip_prefix("vmlinuz-") else {
+            continue;
+        };
+        let initramfs = boot_dir.join(format!("initramfs-{kver}.img"));
+        if entry.path().is_file() && initramfs.is_file() {
+            map.insert(
+                kver.to_string(),
+                KernelPair {
+                    kver: kver.to_string(),
+                    vmlinuz: entry.path(),
+                    initramfs,
+                },
+            );
+        }
+    }
+    map
+}
+
+fn scan_dedup_kernels(kernels_dir: &Path) -> BTreeMap<String, KernelPair> {
+    let mut map = BTreeMap::new();
+    let Ok(entries) = fs::read_dir(kernels_dir) else {
+        return map;
+    };
+    for entry in entries.flatten() {
+        let p = entry.path();
+        if !p.is_dir() {
+            continue;
+        }
+        let Some(kver) = entry.file_name().to_str().map(|s| s.to_string()) else {
+            continue;
+        };
+        let vmlinuz = p.join("vmlinuz");
+        let initramfs = p.join("initramfs.img");
+        if vmlinuz.is_file() && initramfs.is_file() {
+            map.insert(
+                kver.clone(),
+                KernelPair {
+                    kver,
+                    vmlinuz,
+                    initramfs,
+                },
+            );
+        }
+    }
+    map
+}
+
+fn find_snapshot_kernel(
+    root: &Path,
+    esp: &Path,
+    snap_id: u64,
+    host_kernels: &BTreeMap<String, KernelPair>,
+    dedup_kernels: &BTreeMap<String, KernelPair>,
+) -> Option<KernelPair> {
+    let snap_root = root.join(format!(".snapshots/{snap_id}/snapshot"));
+    let snap_boot = snap_root.join("boot");
+    let snap_kernels = scan_boot_kernels(&snap_boot);
+    if let Some((_, pair)) = snap_kernels.iter().next_back() {
+        return Some(pair.clone());
+    }
+
+    // Match modules present in snapshot /lib/modules against already-cached or live /boot kernels.
+    let snap_modules = snap_root.join("lib/modules");
+    if let Ok(entries) = fs::read_dir(&snap_modules) {
+        let mut versions: Vec<String> = entries
+            .flatten()
+            .filter(|e| e.path().is_dir())
+            .filter_map(|e| e.file_name().to_str().map(ToOwned::to_owned))
+            .collect();
+        versions.sort();
+        for kver in versions.into_iter().rev() {
+            if let Some(pair) = dedup_kernels.get(&kver) {
+                return Some(pair.clone());
+            }
+            if let Some(pair) = host_kernels.get(&kver) {
+                return Some(pair.clone());
+            }
+        }
+    }
+
+    let _ = esp;
+    host_kernels
+        .iter()
+        .next_back()
+        .map(|(_, p)| p.clone())
+        .or_else(|| dedup_kernels.iter().next_back().map(|(_, p)| p.clone()))
+}
+
+fn pair_total_size(pair: &KernelPair) -> u64 {
+    let v_sz = fs::metadata(&pair.vmlinuz).map(|m| m.len()).unwrap_or(0);
+    let i_sz = fs::metadata(&pair.initramfs).map(|m| m.len()).unwrap_or(0);
+    v_sz + i_sz
+}
+
+fn dir_size(dir: &Path) -> u64 {
+    fs::read_dir(dir)
+        .ok()
+        .into_iter()
+        .flatten()
+        .flatten()
+        .filter_map(|e| e.metadata().ok())
+        .map(|m| m.len())
+        .sum()
+}
+
+pub fn statvfs_free_bytes(path: &Path) -> Result<u64> {
+    let target = if path.exists() {
+        path
+    } else {
+        path.parent().unwrap_or_else(|| Path::new("/"))
+    };
+    let c_path = CString::new(target.as_os_str().as_bytes())
+        .context("ESP path contains interior NUL byte")?;
+    let mut stat: libc::statvfs = unsafe { std::mem::zeroed() };
+    let rc = unsafe { libc::statvfs(c_path.as_ptr(), &mut stat) };
+    if rc != 0 {
+        return Err(std::io::Error::last_os_error())
+            .with_context(|| format!("statvfs failed for {}", target.display()));
+    }
+    #[allow(clippy::unnecessary_cast)]
+    Ok((stat.f_bavail as u64).saturating_mul(stat.f_frsize as u64))
+}
+
+fn sanitize_limine_label(input: &str) -> String {
+    let cleaned: String = input
+        .chars()
+        .map(|c| {
+            if c == '\n' || c == '\r' || c == '/' {
+                ' '
+            } else {
+                c
+            }
+        })
+        .collect();
+    let trimmed = cleaned.trim();
+    if trimmed.is_empty() {
+        "snapshot".to_string()
+    } else {
+        trimmed.chars().take(64).collect()
+    }
+}
+
+/// Synchronizes Limine snapshot boot entries and deduplicated kernels on the ESP.
+pub fn sync_snapshots(cfg: &SyncConfig) -> Result<SyncReport> {
+    let existing_conf = if cfg.limine_conf.exists() {
+        fs::read_to_string(&cfg.limine_conf)
+            .with_context(|| format!("failed to read {}", cfg.limine_conf.display()))?
+    } else {
+        String::new()
+    };
+    let (user_conf, _) = split_managed_block(&existing_conf);
+    let base_cmdline = extract_base_cmdline(&user_conf);
+
+    let snapshots = match &cfg.snapshots_override {
+        Some(list) => {
+            let mut sorted = list.clone();
+            sorted.sort_by_key(|a| std::cmp::Reverse(a.id));
+            sorted
+        }
+        None => discover_snapshots(&cfg.root)?,
+    };
+
+    let host_boot = cfg.root.join("boot");
+    let mut host_kernels = scan_boot_kernels(&host_boot);
+    if host_kernels.is_empty() && cfg.esp != host_boot {
+        host_kernels = scan_boot_kernels(&cfg.esp);
+    }
+    let kernels_dir = cfg.esp.join("conchy-kernels");
+    let dedup_kernels = scan_dedup_kernels(&kernels_dir);
+
+    let mut initial_free = match cfg.available_space_override {
+        Some(v) => v,
+        None => statvfs_free_bytes(&cfg.esp)?,
+    };
+
+    // Match each candidate snapshot to its kernel pair up to max_entries.
+    let mut candidates: Vec<(SnapshotEntry, KernelPair)> = Vec::new();
+    for snap in snapshots.into_iter().take(cfg.max_entries) {
+        if let Some(pair) =
+            find_snapshot_kernel(&cfg.root, &cfg.esp, snap.id, &host_kernels, &dedup_kernels)
+        {
+            candidates.push((snap, pair));
+        }
+    }
+
+    // Identify dedup dirs currently referenced by host or candidate snapshots; prune unreferenced dirs first to free ESP space.
+    let mut keep_kvers: BTreeSet<String> = candidates.iter().map(|(_, p)| p.kver.clone()).collect();
+    for kver in host_kernels.keys() {
+        keep_kvers.insert(kver.clone());
+    }
+
+    let mut pruned_kernels = Vec::new();
+    for existing_kver in dedup_kernels.keys() {
+        if !keep_kvers.contains(existing_kver) {
+            let orphan_dir = kernels_dir.join(existing_kver);
+            let freed = dir_size(&orphan_dir);
+            if !cfg.dry_run {
+                fs::remove_dir_all(&orphan_dir)
+                    .with_context(|| format!("failed to prune {}", orphan_dir.display()))?;
+            }
+            initial_free = initial_free.saturating_add(freed);
+            pruned_kernels.push(existing_kver.clone());
+        }
+    }
+
+    // Budget new kernel copies against min_free_bytes.
+    let mut remaining_budget = initial_free.saturating_sub(cfg.min_free_bytes);
+    let mut planned_copies: BTreeMap<String, KernelPair> = BTreeMap::new();
+    let mut kept_entries: Vec<(SnapshotEntry, KernelPair)> = Vec::new();
+    let mut skipped_for_space = Vec::new();
+
+    for (snap, pair) in candidates {
+        let already_on_esp =
+            dedup_kernels.contains_key(&pair.kver) || planned_copies.contains_key(&pair.kver);
+        if already_on_esp {
+            kept_entries.push((snap, pair));
+            continue;
+        }
+        let needed = pair_total_size(&pair);
+        if needed <= remaining_budget {
+            remaining_budget -= needed;
+            planned_copies.insert(pair.kver.clone(), pair.clone());
+            kept_entries.push((snap, pair));
+        } else {
+            skipped_for_space.push(snap.id);
+        }
+    }
+
+    if !cfg.dry_run && !planned_copies.is_empty() {
+        fs::create_dir_all(&kernels_dir)
+            .with_context(|| format!("failed to create {}", kernels_dir.display()))?;
+        for (kver, pair) in &planned_copies {
+            let dest_dir = kernels_dir.join(kver);
+            fs::create_dir_all(&dest_dir)
+                .with_context(|| format!("failed to create {}", dest_dir.display()))?;
+            let dst_vmlinuz = dest_dir.join("vmlinuz");
+            let dst_initramfs = dest_dir.join("initramfs.img");
+            if !dst_vmlinuz.exists() {
+                fs::copy(&pair.vmlinuz, &dst_vmlinuz).with_context(|| {
+                    format!(
+                        "failed to copy {} -> {}",
+                        pair.vmlinuz.display(),
+                        dst_vmlinuz.display()
+                    )
+                })?;
+            }
+            if !dst_initramfs.exists() {
+                fs::copy(&pair.initramfs, &dst_initramfs).with_context(|| {
+                    format!(
+                        "failed to copy {} -> {}",
+                        pair.initramfs.display(),
+                        dst_initramfs.display()
+                    )
+                })?;
+            }
+        }
+    }
+
+    let managed_block = render_managed_block(&kept_entries, &base_cmdline, &cfg.boot_prefix);
+    let mut new_conf = user_conf.trim_end().to_string();
+    if !managed_block.is_empty() {
+        if !new_conf.is_empty() {
+            new_conf.push_str("\n\n");
+        }
+        new_conf.push_str(&managed_block);
+    }
+    if !new_conf.is_empty() && !new_conf.ends_with('\n') {
+        new_conf.push('\n');
+    }
+
+    let changed =
+        new_conf != existing_conf || !planned_copies.is_empty() || !pruned_kernels.is_empty();
+    if !cfg.dry_run && new_conf != existing_conf {
+        if let Some(parent) = cfg.limine_conf.parent() {
+            fs::create_dir_all(parent)?;
+        }
+        let tmp_path = cfg.limine_conf.with_extension("conf.tmp");
+        fs::write(&tmp_path, &new_conf)
+            .with_context(|| format!("failed to write {}", tmp_path.display()))?;
+        fs::rename(&tmp_path, &cfg.limine_conf)
+            .with_context(|| format!("failed to install {}", cfg.limine_conf.display()))?;
+    }
+
+    let active_kernels_set: BTreeSet<String> =
+        kept_entries.iter().map(|(_, p)| p.kver.clone()).collect();
+    let free_bytes_after = cfg.min_free_bytes.saturating_add(remaining_budget);
+
+    Ok(SyncReport {
+        added_entries: kept_entries.iter().map(|(s, _)| s.id).collect(),
+        skipped_for_space,
+        pruned_kernels,
+        active_kernels: active_kernels_set.into_iter().collect(),
+        free_bytes_after,
+        changed,
+    })
+}
+
+fn render_managed_block(
+    entries: &[(SnapshotEntry, KernelPair)],
+    base_cmdline: &str,
+    boot_prefix: &str,
+) -> String {
+    if entries.is_empty() {
+        return String::new();
+    }
+    let prefix = boot_prefix.trim_end_matches('/');
+    let mut out = String::new();
+    out.push_str(MANAGED_BEGIN);
+    out.push('\n');
+    out.push_str("/+Snapshots\n");
+    for (snap, pair) in entries {
+        let date_short = if snap.date.len() >= 16 {
+            &snap.date[..16]
+        } else if snap.date.is_empty() {
+            "unknown-date"
+        } else {
+            snap.date.as_str()
+        };
+        let label = sanitize_limine_label(&snap.description);
+        let title = format!(
+            "Snapshot #{} ({}) [{}] {}",
+            snap.id, date_short, snap.snap_type, label
+        );
+        let cmdline = if base_cmdline.is_empty() {
+            format!("rootflags=subvol={} rd.overlay=1 rw", snap.subvol_path)
+        } else {
+            format!(
+                "{} rootflags=subvol={} rd.overlay=1 rw",
+                base_cmdline, snap.subvol_path
+            )
+        };
+        out.push_str(&format!("//{title}\n"));
+        out.push_str("    protocol: linux\n");
+        out.push_str(&format!(
+            "    path: {prefix}/conchy-kernels/{}/vmlinuz\n",
+            pair.kver
+        ));
+        out.push_str(&format!(
+            "    module_path: {prefix}/conchy-kernels/{}/initramfs.img\n",
+            pair.kver
+        ));
+        out.push_str(&format!("    cmdline: {cmdline}\n"));
+    }
+    out.push_str(MANAGED_END);
+    out
+}
+
+/// Detects whether the current booted root is running from `@snapshots/<N>/snapshot`.
+pub fn detect_snapshot_boot(cmdline: &str, mountinfo: &str, root: &Path) -> SnapshotBootStatus {
+    let mut subvolume: Option<String> = None;
+    let mut overlay = false;
+
+    for tok in cmdline.split_whitespace() {
+        if let Some(val) = tok.strip_prefix("rootflags=") {
+            for opt in val.split(',') {
+                if let Some(subvol) = opt.strip_prefix("subvol=") {
+                    let trimmed = subvol.trim_start_matches('/');
+                    if trimmed.starts_with("@snapshots/") {
+                        subvolume = Some(trimmed.to_string());
+                    }
+                }
+            }
+        } else if tok == "rd.overlay=1" || tok.starts_with("rd.overlay=yes") {
+            overlay = true;
+        }
+    }
+
+    for line in mountinfo.lines() {
+        let fields: Vec<&str> = line.split_whitespace().collect();
+        if fields.len() >= 9 && fields[4] == "/" {
+            let root_field = fields[3].trim_start_matches('/');
+            if root_field.starts_with("@snapshots/") && subvolume.is_none() {
+                subvolume = Some(root_field.to_string());
+            }
+            if let Some(sep_idx) = fields.iter().position(|&f| f == "-")
+                && let Some(&fstype) = fields.get(sep_idx + 1)
+                && fstype == "overlay"
+            {
+                overlay = true;
+            }
+        }
+    }
+
+    let snapshot_id = subvolume.as_deref().and_then(|s| {
+        let rest = s.strip_prefix("@snapshots/")?;
+        rest.split('/').next()?.parse::<u64>().ok()
+    });
+
+    let (description, date) = if let Some(id) = snapshot_id {
+        let info_path = root.join(format!(".snapshots/{id}/info.xml"));
+        if let Ok(xml) = fs::read_to_string(info_path) {
+            (
+                extract_xml_tag(&xml, "description"),
+                extract_xml_tag(&xml, "date"),
+            )
+        } else {
+            (None, None)
+        }
+    } else {
+        (None, None)
+    };
+
+    SnapshotBootStatus {
+        is_snapshot_boot: snapshot_id.is_some(),
+        snapshot_id,
+        subvolume,
+        overlay,
+        description,
+        date,
+    }
+}
+
+/// Installs Void Linux kernel and hourly snapper hooks for `conchy-snap-boot`.
+pub fn install_hooks(root: &Path) -> Result<Vec<PathBuf>> {
+    let hook_script = "#!/bin/sh\n[ -x /usr/bin/conchy-snap-boot ] && exec /usr/bin/conchy-snap-boot sync\nexit 0\n";
+    let targets = [
+        root.join("etc/kernel.d/post-install/90-conchy-snap-boot"),
+        root.join("etc/kernel.d/post-remove/90-conchy-snap-boot"),
+        root.join("etc/cron.hourly/z-conchy-snap-boot"),
+    ];
+    for path in &targets {
+        if let Some(parent) = path.parent() {
+            fs::create_dir_all(parent)?;
+        }
+        fs::write(path, hook_script)?;
+        fs::set_permissions(path, fs::Permissions::from_mode(0o755))?;
+    }
+    Ok(targets.to_vec())
+}
