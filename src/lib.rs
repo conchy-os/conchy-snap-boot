@@ -1,3 +1,5 @@
+pub mod blake2b;
+
 use std::collections::{BTreeMap, BTreeSet};
 use std::ffi::CString;
 use std::fs;
@@ -44,6 +46,8 @@ pub struct SyncConfig {
     pub dry_run: bool,
     pub snapshots_override: Option<Vec<SnapshotEntry>>,
     pub available_space_override: Option<u64>,
+    /// Override Secure Boot hashing & signing (`None` = auto-detect from `<root>/etc/conchy/secureboot.conf`).
+    pub secure_boot: Option<bool>,
 }
 
 impl SyncConfig {
@@ -58,6 +62,7 @@ impl SyncConfig {
             dry_run: false,
             snapshots_override: None,
             available_space_override: None,
+            secure_boot: None,
         }
     }
 }
@@ -70,6 +75,12 @@ pub struct SyncReport {
     pub active_kernels: Vec<String>,
     pub free_bytes_after: u64,
     pub changed: bool,
+    #[serde(default)]
+    pub secure_boot_enabled: bool,
+    #[serde(default)]
+    pub secure_boot_signed: bool,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub limine_conf_blake2b: Option<String>,
 }
 
 #[derive(Debug, Clone)]
@@ -506,6 +517,13 @@ pub fn sync_snapshots(cfg: &SyncConfig) -> Result<SyncReport> {
         new_conf.push('\n');
     }
 
+    let sb_enabled = cfg
+        .secure_boot
+        .unwrap_or_else(|| is_secure_boot_configured(&cfg.root));
+    if sb_enabled {
+        new_conf = inject_blake2b_hashes(&new_conf, &cfg.esp, &cfg.boot_prefix)?;
+    }
+
     let changed =
         new_conf != existing_conf || !planned_copies.is_empty() || !pruned_kernels.is_empty();
     if !cfg.dry_run && new_conf != existing_conf {
@@ -519,6 +537,21 @@ pub fn sync_snapshots(cfg: &SyncConfig) -> Result<SyncReport> {
             .with_context(|| format!("failed to install {}", cfg.limine_conf.display()))?;
     }
 
+    let limine_conf_blake2b = if sb_enabled {
+        Some(blake2b::blake2b_512_hex(new_conf.as_bytes()))
+    } else {
+        None
+    };
+
+    let mut secure_boot_signed = false;
+    if sb_enabled
+        && !cfg.dry_run
+        && let Some(ref conf_hash) = limine_conf_blake2b
+    {
+        enroll_and_sign_limine(&cfg.root, &cfg.esp, conf_hash)?;
+        secure_boot_signed = true;
+    }
+
     let active_kernels_set: BTreeSet<String> =
         kept_entries.iter().map(|(_, p)| p.kver.clone()).collect();
     let free_bytes_after = cfg.min_free_bytes.saturating_add(remaining_budget);
@@ -530,7 +563,128 @@ pub fn sync_snapshots(cfg: &SyncConfig) -> Result<SyncReport> {
         active_kernels: active_kernels_set.into_iter().collect(),
         free_bytes_after,
         changed,
+        secure_boot_enabled: sb_enabled,
+        secure_boot_signed,
+        limine_conf_blake2b,
     })
+}
+
+/// Checks `<root>/etc/conchy/secureboot.conf` for `enabled=true`.
+pub fn is_secure_boot_configured(root: &Path) -> bool {
+    let conf_path = root.join("etc/conchy/secureboot.conf");
+    let Ok(content) = fs::read_to_string(conf_path) else {
+        return false;
+    };
+    content.lines().any(|line| {
+        let trimmed = line.trim();
+        !trimmed.starts_with('#')
+            && trimmed.split_once('=').is_some_and(|(k, v)| {
+                k.trim() == "enabled" && matches!(v.trim(), "true" | "1" | "yes")
+            })
+    })
+}
+
+/// Appends `#<blake2b-512>` hashes to all `path:` and `module_path:` lines referencing files on `esp`.
+pub fn inject_blake2b_hashes(conf: &str, esp: &Path, boot_prefix: &str) -> Result<String> {
+    let prefix = boot_prefix.trim_end_matches('/');
+    let mut out = String::with_capacity(conf.len() + 512);
+    for line in conf.lines() {
+        let trimmed = line.trim_start();
+        let indent_len = line.len() - trimmed.len();
+        let indent = &line[..indent_len];
+
+        let maybe_kv = trimmed
+            .strip_prefix("path:")
+            .map(|v| ("path:", v))
+            .or_else(|| {
+                trimmed
+                    .strip_prefix("module_path:")
+                    .map(|v| ("module_path:", v))
+            });
+
+        if let Some((key, raw_val)) = maybe_kv {
+            let val = raw_val.trim();
+            // Strip any existing `#<hash>` suffix before recomputing.
+            let clean_val = val.split('#').next().unwrap_or(val).trim();
+            if let Some(rel) = clean_val
+                .strip_prefix(prefix)
+                .or_else(|| clean_val.strip_prefix("boot():"))
+            {
+                let rel_trimmed = rel.trim_start_matches('/');
+                let file_path = esp.join(rel_trimmed);
+                if file_path.is_file() {
+                    let digest = blake2b::blake2b_512_file(&file_path).with_context(|| {
+                        format!(
+                            "failed to hash {} for Limine Secure Boot",
+                            file_path.display()
+                        )
+                    })?;
+                    out.push_str(&format!("{indent}{key} {clean_val}#{digest}\n"));
+                    continue;
+                }
+            }
+        }
+        out.push_str(line);
+        out.push('\n');
+    }
+    Ok(out)
+}
+
+/// Refreshes Limine EFI binaries (when available), embeds `limine.conf` BLAKE2b hash via
+/// `limine enroll-config`, and signs each EFI binary with `sbctl sign`.
+pub fn enroll_and_sign_limine(root: &Path, esp: &Path, conf_hash: &str) -> Result<()> {
+    let stock_efi = root.join("usr/share/limine/BOOTX64.EFI");
+    let targets = [
+        esp.join("EFI/BOOT/BOOTX64.EFI"),
+        esp.join("EFI/limine/BOOTX64.EFI"),
+    ];
+    let mut processed = 0usize;
+    for target in &targets {
+        if !target.is_file() {
+            continue;
+        }
+        if stock_efi.is_file() {
+            fs::copy(&stock_efi, target).with_context(|| {
+                format!(
+                    "failed to refresh {} from {}",
+                    target.display(),
+                    stock_efi.display()
+                )
+            })?;
+        }
+        let target_s = target.to_string_lossy();
+        let enroll = Command::new("limine")
+            .args(["enroll-config", &target_s, conf_hash])
+            .output()
+            .context("failed to run `limine enroll-config`")?;
+        if !enroll.status.success() {
+            anyhow::bail!(
+                "`limine enroll-config {}` failed: {}",
+                target.display(),
+                String::from_utf8_lossy(&enroll.stderr).trim()
+            );
+        }
+        let sign = Command::new("sbctl")
+            .args(["sign", &target_s])
+            .output()
+            .context("failed to run `sbctl sign`")?;
+        if !sign.status.success() {
+            anyhow::bail!(
+                "`sbctl sign {}` failed: {} {}",
+                target.display(),
+                String::from_utf8_lossy(&sign.stdout).trim(),
+                String::from_utf8_lossy(&sign.stderr).trim()
+            );
+        }
+        processed += 1;
+    }
+    if processed == 0 {
+        anyhow::bail!(
+            "no Limine BOOTX64.EFI found under {}/EFI/{{BOOT,limine}}",
+            esp.display()
+        );
+    }
+    Ok(())
 }
 
 fn render_managed_block(

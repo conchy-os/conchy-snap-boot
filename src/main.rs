@@ -44,6 +44,9 @@ enum Commands {
         snapshots_json: Option<PathBuf>,
         #[arg(long)]
         mock_free_bytes: Option<u64>,
+        /// Force Secure Boot BLAKE2b hashing, limine enroll-config, and sbctl signing
+        #[arg(long)]
+        secure_boot: bool,
     },
     /// Detect if the running system booted from a read-only Btrfs snapshot
     DetectSnapshotBoot {
@@ -77,6 +80,7 @@ fn main() -> Result<()> {
             json,
             snapshots_json,
             mock_free_bytes,
+            secure_boot,
         } => {
             let snapshots_override = if let Some(path) = snapshots_json {
                 let raw = fs::read_to_string(&path)?;
@@ -95,6 +99,7 @@ fn main() -> Result<()> {
                 dry_run,
                 snapshots_override,
                 available_space_override: mock_free_bytes,
+                secure_boot: secure_boot.then_some(true),
             };
             let report = sync_snapshots(&cfg)?;
             if json {

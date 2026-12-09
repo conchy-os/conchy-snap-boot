@@ -49,6 +49,7 @@ fn sync_generates_limine_submenu_and_deduplicates_kernels() {
         dry_run: false,
         snapshots_override: None,
         available_space_override: Some(128 * 1024 * 1024),
+        secure_boot: None,
     };
 
     let report = sync_snapshots(&cfg).unwrap();
@@ -93,6 +94,7 @@ fn esp_budget_skips_new_kernels_when_below_reserve() {
         snapshots_override: None,
         // Only 20 KiB above reserve -> fits 6.18.67_1 (8 KiB) for snap 2, skips 6.17.1_1 (400 KiB) for snap 1.
         available_space_override: Some(64 * 1024 * 1024 + 20_000),
+        secure_boot: None,
     };
 
     let report = sync_snapshots(&cfg).unwrap();
@@ -166,4 +168,28 @@ fn cli_detect_and_install_hook_work() {
     let stdout = String::from_utf8_lossy(&out.stdout);
     assert!(stdout.contains("\"is_snapshot_boot\": true"));
     assert!(stdout.contains("\"snapshot_id\": 1"));
+}
+
+#[test]
+fn secure_boot_injects_blake2b_hashes_idempotently() {
+    let tmp = TempDir::new().unwrap();
+    let root = tmp.path();
+    setup_mock_system(root);
+
+    let raw = fs::read_to_string(root.join("boot/limine.conf")).unwrap();
+    let hashed =
+        conchy_snap_boot::inject_blake2b_hashes(&raw, &root.join("boot"), "boot():").unwrap();
+    let expected_vmlinuz = conchy_snap_boot::blake2b::blake2b_512_hex(&vec![b'K'; 4096]);
+    let expected_initrd = conchy_snap_boot::blake2b::blake2b_512_hex(&vec![b'I'; 4096]);
+    assert!(hashed.contains(&format!(
+        "path: boot():/vmlinuz-6.18.67_1#{expected_vmlinuz}"
+    )));
+    assert!(hashed.contains(&format!(
+        "module_path: boot():/initramfs-6.18.67_1.img#{expected_initrd}"
+    )));
+
+    // Re-running on already hashed config is idempotent.
+    let hashed2 =
+        conchy_snap_boot::inject_blake2b_hashes(&hashed, &root.join("boot"), "boot():").unwrap();
+    assert_eq!(hashed, hashed2);
 }
