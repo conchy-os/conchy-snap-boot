@@ -48,6 +48,8 @@ pub struct SyncConfig {
     pub available_space_override: Option<u64>,
     /// Override Secure Boot hashing & signing (`None` = auto-detect from `<root>/etc/conchy/secureboot.conf`).
     pub secure_boot: Option<bool>,
+    /// Optional explicit kernel version to set for the primary `/Conchy OS` Limine entry.
+    pub primary_kernel: Option<String>,
 }
 
 impl SyncConfig {
@@ -63,6 +65,7 @@ impl SyncConfig {
             snapshots_override: None,
             available_space_override: None,
             secure_boot: None,
+            primary_kernel: None,
         }
     }
 }
@@ -81,6 +84,10 @@ pub struct SyncReport {
     pub secure_boot_signed: bool,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub limine_conf_blake2b: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub primary_kernel: Option<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub cleaned_broken_subvols: Vec<String>,
 }
 
 #[derive(Debug, Clone)]
@@ -294,6 +301,110 @@ fn scan_dedup_kernels(kernels_dir: &Path) -> BTreeMap<String, KernelPair> {
     map
 }
 
+#[derive(Debug, PartialEq, Eq)]
+enum VersionToken<'a> {
+    Num(u64),
+    Text(&'a str),
+}
+
+fn tokenize_version(s: &str) -> Vec<VersionToken<'_>> {
+    let mut tokens = Vec::new();
+    for seg in s.split(['.', '_', '-']).filter(|p| !p.is_empty()) {
+        let bytes = seg.as_bytes();
+        let mut i = 0;
+        while i < bytes.len() {
+            let is_digit = bytes[i].is_ascii_digit();
+            let start = i;
+            while i < bytes.len() && bytes[i].is_ascii_digit() == is_digit {
+                i += 1;
+            }
+            let part = &seg[start..i];
+            if is_digit {
+                if let Ok(n) = part.parse::<u64>() {
+                    tokens.push(VersionToken::Num(n));
+                } else {
+                    tokens.push(VersionToken::Text(part));
+                }
+            } else {
+                tokens.push(VersionToken::Text(part));
+            }
+        }
+    }
+    tokens
+}
+
+/// Compares two kernel version strings using numeric segment awareness
+/// (e.g. `6.9.0_1 < 6.18.0_1 < 7.3.0_1`, `6.18.0-rc1_1 < 6.18.0_1`).
+pub fn compare_kernel_versions(a: &str, b: &str) -> std::cmp::Ordering {
+    use std::cmp::Ordering;
+
+    let ta = tokenize_version(a);
+    let tb = tokenize_version(b);
+    for (xa, xb) in ta.iter().zip(tb.iter()) {
+        let ord = match (xa, xb) {
+            (VersionToken::Num(na), VersionToken::Num(nb)) => na.cmp(nb),
+            (VersionToken::Text(sa), VersionToken::Text(sb)) => sa.cmp(sb),
+            (VersionToken::Text(_), VersionToken::Num(_)) => Ordering::Less,
+            (VersionToken::Num(_), VersionToken::Text(_)) => Ordering::Greater,
+        };
+        if ord != Ordering::Equal {
+            return ord;
+        }
+    }
+    ta.len().cmp(&tb.len()).then_with(|| a.cmp(b))
+}
+
+fn latest_kernel_pair(map: &BTreeMap<String, KernelPair>) -> Option<&KernelPair> {
+    map.values()
+        .max_by(|a, b| compare_kernel_versions(&a.kver, &b.kver))
+}
+
+/// Updates the primary `/Conchy OS` Limine entry's `path:` and initramfs `module_path:`
+/// to point at `kver`, preserving `cmdline:`, microcode modules, and all other entries.
+pub fn update_primary_entry(user_conf: &str, kver: &str, boot_prefix: &str) -> String {
+    let prefix = boot_prefix.trim_end_matches('/');
+    let mut out = String::with_capacity(user_conf.len() + 64);
+    let mut in_primary = false;
+
+    for line in user_conf.lines() {
+        let trimmed = line.trim();
+        let trimmed_start = line.trim_start();
+        if trimmed_start.starts_with('/') {
+            in_primary = trimmed == "/Conchy OS";
+            out.push_str(line);
+            out.push('\n');
+            continue;
+        }
+
+        if in_primary {
+            let indent_len = line.len() - trimmed_start.len();
+            let indent = &line[..indent_len];
+
+            if trimmed_start.starts_with("path:") {
+                out.push_str(&format!("{indent}path: {prefix}/vmlinuz-{kver}\n"));
+                continue;
+            }
+            if let Some(raw_val) = trimmed_start.strip_prefix("module_path:") {
+                let clean_val = raw_val.trim().split('#').next().unwrap_or("").trim();
+                if clean_val.contains("initramfs") || clean_val.contains("initrd") {
+                    out.push_str(&format!(
+                        "{indent}module_path: {prefix}/initramfs-{kver}.img\n"
+                    ));
+                    continue;
+                }
+            }
+        }
+
+        out.push_str(line);
+        out.push('\n');
+    }
+
+    if !user_conf.ends_with('\n') && out.ends_with('\n') {
+        out.pop();
+    }
+    out
+}
+
 fn find_snapshot_kernel(
     root: &Path,
     esp: &Path,
@@ -304,7 +415,7 @@ fn find_snapshot_kernel(
     let snap_root = root.join(format!(".snapshots/{snap_id}/snapshot"));
     let snap_boot = snap_root.join("boot");
     let snap_kernels = scan_boot_kernels(&snap_boot);
-    if let Some((_, pair)) = snap_kernels.iter().next_back() {
+    if let Some(pair) = latest_kernel_pair(&snap_kernels) {
         return Some(pair.clone());
     }
 
@@ -316,7 +427,7 @@ fn find_snapshot_kernel(
             .filter(|e| e.path().is_dir())
             .filter_map(|e| e.file_name().to_str().map(ToOwned::to_owned))
             .collect();
-        versions.sort();
+        versions.sort_by(|a, b| compare_kernel_versions(a, b));
         for kver in versions.into_iter().rev() {
             if let Some(pair) = dedup_kernels.get(&kver) {
                 return Some(pair.clone());
@@ -328,11 +439,9 @@ fn find_snapshot_kernel(
     }
 
     let _ = esp;
-    host_kernels
-        .iter()
-        .next_back()
-        .map(|(_, p)| p.clone())
-        .or_else(|| dedup_kernels.iter().next_back().map(|(_, p)| p.clone()))
+    latest_kernel_pair(host_kernels)
+        .or_else(|| latest_kernel_pair(dedup_kernels))
+        .cloned()
 }
 
 fn pair_total_size(pair: &KernelPair) -> u64 {
@@ -397,7 +506,7 @@ pub fn sync_snapshots(cfg: &SyncConfig) -> Result<SyncReport> {
     } else {
         String::new()
     };
-    let (user_conf, _) = split_managed_block(&existing_conf);
+    let (mut user_conf, _) = split_managed_block(&existing_conf);
     let base_cmdline = extract_base_cmdline(&user_conf);
 
     let snapshots = match &cfg.snapshots_override {
@@ -416,6 +525,56 @@ pub fn sync_snapshots(cfg: &SyncConfig) -> Result<SyncReport> {
     }
     let kernels_dir = cfg.esp.join("conchy-kernels");
     let dedup_kernels = scan_dedup_kernels(&kernels_dir);
+
+    let selected_primary_kernel = if let Some(ref requested) = cfg.primary_kernel {
+        if host_kernels.contains_key(requested) {
+            Some(requested.clone())
+        } else if let Some(pair) = dedup_kernels.get(requested) {
+            let dst_vmlinuz = cfg.esp.join(format!("vmlinuz-{requested}"));
+            let dst_initramfs = cfg.esp.join(format!("initramfs-{requested}.img"));
+            if !cfg.dry_run {
+                if !dst_vmlinuz.exists() {
+                    fs::copy(&pair.vmlinuz, &dst_vmlinuz).with_context(|| {
+                        format!(
+                            "failed to restore {} -> {}",
+                            pair.vmlinuz.display(),
+                            dst_vmlinuz.display()
+                        )
+                    })?;
+                }
+                if !dst_initramfs.exists() {
+                    fs::copy(&pair.initramfs, &dst_initramfs).with_context(|| {
+                        format!(
+                            "failed to restore {} -> {}",
+                            pair.initramfs.display(),
+                            dst_initramfs.display()
+                        )
+                    })?;
+                }
+            }
+            host_kernels.insert(
+                requested.clone(),
+                KernelPair {
+                    kver: requested.clone(),
+                    vmlinuz: dst_vmlinuz,
+                    initramfs: dst_initramfs,
+                },
+            );
+            Some(requested.clone())
+        } else {
+            anyhow::bail!(
+                "requested primary kernel '{requested}' not found in {} or {}",
+                host_boot.display(),
+                kernels_dir.display()
+            );
+        }
+    } else {
+        latest_kernel_pair(&host_kernels).map(|p| p.kver.clone())
+    };
+
+    if let Some(ref kver) = selected_primary_kernel {
+        user_conf = update_primary_entry(&user_conf, kver, &cfg.boot_prefix);
+    }
 
     let mut initial_free = match cfg.available_space_override {
         Some(v) => v,
@@ -552,6 +711,12 @@ pub fn sync_snapshots(cfg: &SyncConfig) -> Result<SyncReport> {
         secure_boot_signed = true;
     }
 
+    let cleaned_broken_subvols = if !cfg.dry_run && cfg.root == Path::new("/") {
+        cleanup_broken_subvolumes()
+    } else {
+        Vec::new()
+    };
+
     let active_kernels_set: BTreeSet<String> =
         kept_entries.iter().map(|(_, p)| p.kver.clone()).collect();
     let free_bytes_after = cfg.min_free_bytes.saturating_add(remaining_budget);
@@ -566,7 +731,114 @@ pub fn sync_snapshots(cfg: &SyncConfig) -> Result<SyncReport> {
         secure_boot_enabled: sb_enabled,
         secure_boot_signed,
         limine_conf_blake2b,
+        primary_kernel: selected_primary_kernel,
+        cleaned_broken_subvols,
     })
+}
+
+/// Extracts top-level mounted subvolume names (e.g. `@`, `@broken-...`) from `/proc/self/mountinfo`.
+pub fn mounted_subvolumes_from_mountinfo(mountinfo: &str) -> BTreeSet<String> {
+    let mut mounted = BTreeSet::new();
+    for line in mountinfo.lines() {
+        let fields: Vec<&str> = line.split_whitespace().collect();
+        if fields.len() >= 5 {
+            let root_field = fields[3].trim_start_matches('/');
+            if !root_field.is_empty() {
+                mounted.insert(root_field.to_string());
+                if let Some(top) = root_field.split('/').next()
+                    && !top.is_empty()
+                {
+                    mounted.insert(top.to_string());
+                }
+            }
+        }
+    }
+    mounted
+}
+
+/// Filters candidate subvolume names to `@broken-*` entries that are not currently mounted.
+pub fn select_deletable_broken_subvols<I, S>(entries: I, mountinfo: &str) -> Vec<String>
+where
+    I: IntoIterator<Item = S>,
+    S: AsRef<str>,
+{
+    let mounted = mounted_subvolumes_from_mountinfo(mountinfo);
+    let mut deletable: Vec<String> = entries
+        .into_iter()
+        .map(|s| s.as_ref().to_string())
+        .filter(|name| name.starts_with("@broken-") && !mounted.contains(name))
+        .collect();
+    deletable.sort();
+    deletable
+}
+
+fn resolve_root_btrfs_device() -> Option<String> {
+    for target in ["/.snapshots", "/", "/home", "/var/log"] {
+        if let Ok(out) = Command::new("findmnt")
+            .args(["-n", "-o", "FSTYPE,SOURCE", target])
+            .output()
+            && out.status.success()
+        {
+            let stdout = String::from_utf8_lossy(&out.stdout);
+            let mut parts = stdout.split_whitespace();
+            let fstype = parts.next().unwrap_or("");
+            let raw_src = parts.next().unwrap_or("");
+            if fstype == "btrfs" {
+                let dev = raw_src.split('[').next().unwrap_or(raw_src).trim();
+                if dev.starts_with('/') {
+                    return Some(dev.to_string());
+                }
+            }
+        }
+    }
+    None
+}
+
+/// Best-effort cleanup of unmounted `@broken-*` Btrfs subvolumes on the top-level Btrfs root (`subvolid=5`).
+fn cleanup_broken_subvolumes() -> Vec<String> {
+    let Some(src_dev) = resolve_root_btrfs_device() else {
+        return Vec::new();
+    };
+    let mnt_dir = PathBuf::from("/run/conchy-snap-boot-cleanup");
+    if fs::create_dir_all(&mnt_dir).is_err() {
+        return Vec::new();
+    }
+    let mnt_str = mnt_dir.to_string_lossy().into_owned();
+    let mount_ok = Command::new("mount")
+        .args(["-o", "subvolid=5", &src_dev, &mnt_str])
+        .output()
+        .is_ok_and(|o| o.status.success());
+    if !mount_ok {
+        let _ = fs::remove_dir(&mnt_dir);
+        return Vec::new();
+    }
+
+    let mountinfo = fs::read_to_string("/proc/self/mountinfo").unwrap_or_default();
+    let entries: Vec<String> = fs::read_dir(&mnt_dir)
+        .ok()
+        .into_iter()
+        .flatten()
+        .flatten()
+        .filter(|e| e.path().is_dir())
+        .filter_map(|e| e.file_name().to_str().map(ToOwned::to_owned))
+        .collect();
+
+    let candidates = select_deletable_broken_subvols(entries, &mountinfo);
+    let mut deleted = Vec::new();
+    for name in candidates {
+        let target = mnt_dir.join(&name);
+        if let Ok(out) = Command::new("btrfs")
+            .args(["subvolume", "delete", &target.to_string_lossy()])
+            .output()
+            && out.status.success()
+        {
+            deleted.push(name);
+        }
+    }
+
+    let _ = Command::new("umount").arg(&mnt_str).output();
+    let _ = fs::remove_dir(&mnt_dir);
+    deleted
 }
 
 /// Checks `<root>/etc/conchy/secureboot.conf` for `enabled=true`.

@@ -47,6 +47,9 @@ enum Commands {
         /// Force Secure Boot BLAKE2b hashing, limine enroll-config, and sbctl signing
         #[arg(long)]
         secure_boot: bool,
+        /// Explicitly set the kernel version for the primary `/Conchy OS` Limine entry
+        #[arg(long, alias = "kernel")]
+        primary_kernel: Option<String>,
     },
     /// Detect if the running system booted from a read-only Btrfs snapshot
     DetectSnapshotBoot {
@@ -81,6 +84,7 @@ fn main() -> Result<()> {
             snapshots_json,
             mock_free_bytes,
             secure_boot,
+            primary_kernel,
         } => {
             let snapshots_override = if let Some(path) = snapshots_json {
                 let raw = fs::read_to_string(&path)?;
@@ -100,6 +104,7 @@ fn main() -> Result<()> {
                 snapshots_override,
                 available_space_override: mock_free_bytes,
                 secure_boot: secure_boot.then_some(true),
+                primary_kernel,
             };
             let report = sync_snapshots(&cfg)?;
             if json {
