@@ -6,7 +6,7 @@ use clap::{Parser, Subcommand};
 
 use conchy_snap_boot::{
     DEFAULT_MAX_ENTRIES, SnapshotEntry, SyncConfig, detect_snapshot_boot, install_hooks,
-    sync_snapshots,
+    kernel_status, pin_kernel, sync_snapshots, unpin_kernel,
 };
 
 #[derive(Debug, Parser)]
@@ -50,6 +50,63 @@ enum Commands {
         /// Explicitly set the kernel version for the primary `/Conchy OS` Limine entry
         #[arg(long, alias = "kernel")]
         primary_kernel: Option<String>,
+    },
+    /// Pin the primary `/Conchy OS` Limine entry to a specific kernel version
+    Pin {
+        /// Kernel version to pin (e.g. `6.18.68_1`)
+        kernel: String,
+        #[arg(long, default_value = "/")]
+        root: PathBuf,
+        #[arg(long, default_value = "/boot")]
+        esp: PathBuf,
+        #[arg(long, default_value = "/boot/limine.conf")]
+        limine_conf: PathBuf,
+        #[arg(long, default_value_t = DEFAULT_MAX_ENTRIES)]
+        max_entries: usize,
+        #[arg(long, default_value_t = 64)]
+        min_free_mb: u64,
+        #[arg(long, default_value = "boot():")]
+        boot_prefix: String,
+        #[arg(long)]
+        dry_run: bool,
+        #[arg(long)]
+        json: bool,
+        /// Force Secure Boot BLAKE2b hashing, limine enroll-config, and sbctl signing
+        #[arg(long)]
+        secure_boot: bool,
+    },
+    /// Remove persistent kernel pinning and revert `/Conchy OS` to the latest installed kernel
+    Unpin {
+        #[arg(long, default_value = "/")]
+        root: PathBuf,
+        #[arg(long, default_value = "/boot")]
+        esp: PathBuf,
+        #[arg(long, default_value = "/boot/limine.conf")]
+        limine_conf: PathBuf,
+        #[arg(long, default_value_t = DEFAULT_MAX_ENTRIES)]
+        max_entries: usize,
+        #[arg(long, default_value_t = 64)]
+        min_free_mb: u64,
+        #[arg(long, default_value = "boot():")]
+        boot_prefix: String,
+        #[arg(long)]
+        dry_run: bool,
+        #[arg(long)]
+        json: bool,
+        /// Force Secure Boot BLAKE2b hashing, limine enroll-config, and sbctl signing
+        #[arg(long)]
+        secure_boot: bool,
+    },
+    /// Show current kernel pinning and resolved primary kernel status
+    Status {
+        #[arg(long, default_value = "/")]
+        root: PathBuf,
+        #[arg(long, default_value = "/boot")]
+        esp: PathBuf,
+        #[arg(long, default_value = "/boot/limine.conf")]
+        limine_conf: PathBuf,
+        #[arg(long)]
+        json: bool,
     },
     /// Detect if the running system booted from a read-only Btrfs snapshot
     DetectSnapshotBoot {
@@ -116,6 +173,111 @@ fn main() -> Result<()> {
                     report.skipped_for_space.len(),
                     report.pruned_kernels.len(),
                     report.free_bytes_after / (1024 * 1024)
+                );
+            }
+        }
+        Commands::Pin {
+            kernel,
+            root,
+            esp,
+            limine_conf,
+            max_entries,
+            min_free_mb,
+            boot_prefix,
+            dry_run,
+            json,
+            secure_boot,
+        } => {
+            let cfg = SyncConfig {
+                root,
+                esp,
+                limine_conf,
+                max_entries,
+                min_free_bytes: min_free_mb.saturating_mul(1024 * 1024),
+                boot_prefix,
+                dry_run,
+                snapshots_override: None,
+                available_space_override: None,
+                secure_boot: secure_boot.then_some(true),
+                primary_kernel: None,
+            };
+            let report = pin_kernel(&cfg, &kernel)?;
+            if json {
+                println!("{}", serde_json::to_string_pretty(&report)?);
+            } else {
+                println!(
+                    "conchy-snap-boot: pinned_kernel={} primary_kernel={}",
+                    report.pinned_kernel.as_deref().unwrap_or("none"),
+                    report.primary_kernel.as_deref().unwrap_or("none")
+                );
+            }
+        }
+        Commands::Unpin {
+            root,
+            esp,
+            limine_conf,
+            max_entries,
+            min_free_mb,
+            boot_prefix,
+            dry_run,
+            json,
+            secure_boot,
+        } => {
+            let cfg = SyncConfig {
+                root,
+                esp,
+                limine_conf,
+                max_entries,
+                min_free_bytes: min_free_mb.saturating_mul(1024 * 1024),
+                boot_prefix,
+                dry_run,
+                snapshots_override: None,
+                available_space_override: None,
+                secure_boot: secure_boot.then_some(true),
+                primary_kernel: None,
+            };
+            let report = unpin_kernel(&cfg)?;
+            if json {
+                println!("{}", serde_json::to_string_pretty(&report)?);
+            } else {
+                println!(
+                    "conchy-snap-boot: unpinned (primary_kernel={})",
+                    report.primary_kernel.as_deref().unwrap_or("none")
+                );
+            }
+        }
+        Commands::Status {
+            root,
+            esp,
+            limine_conf,
+            json,
+        } => {
+            let cfg = SyncConfig {
+                root,
+                esp,
+                limine_conf,
+                dry_run: true,
+                ..SyncConfig::system_default()
+            };
+            let status = kernel_status(&cfg)?;
+            if json {
+                println!("{}", serde_json::to_string_pretty(&status)?);
+            } else {
+                println!(
+                    "pinned_kernel: {}",
+                    status.pinned_kernel.as_deref().unwrap_or("auto (unpinned)")
+                );
+                println!(
+                    "primary_kernel: {}",
+                    status.primary_kernel.as_deref().unwrap_or("none")
+                );
+                println!(
+                    "installed_kernels: {}",
+                    if status.installed_kernels.is_empty() {
+                        "none".to_string()
+                    } else {
+                        status.installed_kernels.join(", ")
+                    }
                 );
             }
         }

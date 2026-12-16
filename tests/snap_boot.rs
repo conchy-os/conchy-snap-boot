@@ -3,7 +3,9 @@ use std::process::Command;
 
 use conchy_snap_boot::{
     MANAGED_BEGIN, MANAGED_END, SyncConfig, compare_kernel_versions, detect_snapshot_boot,
-    install_hooks, select_deletable_broken_subvols, sync_snapshots, update_primary_entry,
+    install_hooks, pin_kernel, read_pinned_kernel, resolve_primary_kernel,
+    select_deletable_broken_subvols, sync_snapshots, unpin_kernel, update_primary_entry,
+    write_pinned_kernel,
 };
 use tempfile::TempDir;
 
@@ -399,4 +401,290 @@ fn broken_subvolume_cleanup_skips_mounted_and_selects_unmounted() {
             "@broken-20261215090000".to_string(),
         ]
     );
+}
+
+fn setup_dual_kernel_system(root: &std::path::Path) {
+    fs::create_dir_all(root.join("boot")).unwrap();
+    fs::write(root.join("boot/vmlinuz-6.18.68_1"), vec![b'L'; 4096]).unwrap();
+    fs::write(root.join("boot/initramfs-6.18.68_1.img"), vec![b'l'; 4096]).unwrap();
+    fs::write(root.join("boot/vmlinuz-7.3.0_1"), vec![b'M'; 4096]).unwrap();
+    fs::write(root.join("boot/initramfs-7.3.0_1.img"), vec![b'm'; 4096]).unwrap();
+
+    fs::write(
+        root.join("boot/limine.conf"),
+        "timeout: 5\n\n/Conchy OS\n    protocol: linux\n    path: boot():/vmlinuz-7.3.0_1\n    module_path: boot():/initramfs-7.3.0_1.img\n    cmdline: root=UUID=abc rootflags=subvol=@ rw quiet\n",
+    )
+    .unwrap();
+}
+
+#[test]
+fn pin_kernel_persists_across_syncs_and_rehashes_secure_boot() {
+    let tmp = TempDir::new().unwrap();
+    let root = tmp.path();
+    setup_dual_kernel_system(root);
+
+    let cfg = SyncConfig {
+        root: root.to_path_buf(),
+        esp: root.join("boot"),
+        limine_conf: root.join("boot/limine.conf"),
+        max_entries: 10,
+        min_free_bytes: 1024 * 1024,
+        boot_prefix: "boot():".into(),
+        dry_run: false,
+        snapshots_override: Some(Vec::new()),
+        available_space_override: Some(128 * 1024 * 1024),
+        secure_boot: Some(false),
+        primary_kernel: None,
+    };
+
+    // Baseline sync without pin picks latest kernel 7.3.0_1.
+    let base_report = sync_snapshots(&cfg).unwrap();
+    assert_eq!(base_report.primary_kernel.as_deref(), Some("7.3.0_1"));
+    assert_eq!(base_report.pinned_kernel, None);
+
+    // Record Secure Boot config hash before pinning.
+    let sb_dry_before = sync_snapshots(&SyncConfig {
+        dry_run: true,
+        secure_boot: Some(true),
+        ..cfg.clone()
+    })
+    .unwrap();
+    assert!(sb_dry_before.secure_boot_enabled);
+    let hash_before = sb_dry_before.limine_conf_blake2b.clone().unwrap();
+
+    // Pin to 6.18.68_1.
+    let pin_report = pin_kernel(&cfg, "6.18.68_1").unwrap();
+    assert_eq!(pin_report.pinned_kernel.as_deref(), Some("6.18.68_1"));
+    assert_eq!(pin_report.primary_kernel.as_deref(), Some("6.18.68_1"));
+    assert!(pin_report.changed);
+
+    // Verify etc/conchy/kernel.conf was persisted.
+    let conf_file = fs::read_to_string(root.join("etc/conchy/kernel.conf")).unwrap();
+    assert!(conf_file.contains("pinned_kernel=6.18.68_1"));
+    assert_eq!(read_pinned_kernel(root).as_deref(), Some("6.18.68_1"));
+
+    // Verify /Conchy OS switched to 6.18.68_1.
+    let limine = fs::read_to_string(root.join("boot/limine.conf")).unwrap();
+    assert!(limine.contains("    path: boot():/vmlinuz-6.18.68_1\n"));
+    assert!(limine.contains("    module_path: boot():/initramfs-6.18.68_1.img\n"));
+
+    // Subsequent sync_snapshots MUST keep 6.18.68_1 and NOT jump back to 7.3.0_1.
+    let resync = sync_snapshots(&cfg).unwrap();
+    assert_eq!(resync.pinned_kernel.as_deref(), Some("6.18.68_1"));
+    assert_eq!(resync.primary_kernel.as_deref(), Some("6.18.68_1"));
+    assert!(!resync.changed);
+    let limine_after = fs::read_to_string(root.join("boot/limine.conf")).unwrap();
+    assert!(limine_after.contains("    path: boot():/vmlinuz-6.18.68_1\n"));
+
+    // Under Secure Boot, BLAKE2b hashes are recomputed for the pinned kernel and config hash changes.
+    let hashed =
+        conchy_snap_boot::inject_blake2b_hashes(&limine_after, &root.join("boot"), "boot():")
+            .unwrap();
+    let expected_vmlinuz = conchy_snap_boot::blake2b::blake2b_512_hex(&vec![b'L'; 4096]);
+    let expected_initrd = conchy_snap_boot::blake2b::blake2b_512_hex(&vec![b'l'; 4096]);
+    assert!(hashed.contains(&format!(
+        "    path: boot():/vmlinuz-6.18.68_1#{expected_vmlinuz}\n"
+    )));
+    assert!(hashed.contains(&format!(
+        "    module_path: boot():/initramfs-6.18.68_1.img#{expected_initrd}\n"
+    )));
+
+    let sb_dry_after = sync_snapshots(&SyncConfig {
+        dry_run: true,
+        secure_boot: Some(true),
+        ..cfg
+    })
+    .unwrap();
+    assert!(sb_dry_after.secure_boot_enabled);
+    assert_eq!(sb_dry_after.pinned_kernel.as_deref(), Some("6.18.68_1"));
+    assert_eq!(sb_dry_after.primary_kernel.as_deref(), Some("6.18.68_1"));
+    let hash_after = sb_dry_after.limine_conf_blake2b.unwrap();
+    assert_ne!(hash_before, hash_after);
+}
+
+#[test]
+fn unpin_kernel_removes_config_and_reverts_to_latest() {
+    let tmp = TempDir::new().unwrap();
+    let root = tmp.path();
+    setup_dual_kernel_system(root);
+
+    let cfg = SyncConfig {
+        root: root.to_path_buf(),
+        esp: root.join("boot"),
+        limine_conf: root.join("boot/limine.conf"),
+        max_entries: 10,
+        min_free_bytes: 1024 * 1024,
+        boot_prefix: "boot():".into(),
+        dry_run: false,
+        snapshots_override: Some(Vec::new()),
+        available_space_override: Some(128 * 1024 * 1024),
+        secure_boot: Some(false),
+        primary_kernel: None,
+    };
+
+    pin_kernel(&cfg, "6.18.68_1").unwrap();
+    assert!(root.join("etc/conchy/kernel.conf").exists());
+
+    let unpin_report = unpin_kernel(&cfg).unwrap();
+    assert!(!root.join("etc/conchy/kernel.conf").exists());
+    assert_eq!(read_pinned_kernel(root), None);
+    assert_eq!(unpin_report.pinned_kernel, None);
+    assert_eq!(unpin_report.primary_kernel.as_deref(), Some("7.3.0_1"));
+    assert!(unpin_report.changed);
+
+    let limine = fs::read_to_string(root.join("boot/limine.conf")).unwrap();
+    assert!(limine.contains("    path: boot():/vmlinuz-7.3.0_1\n"));
+    assert!(limine.contains("    module_path: boot():/initramfs-7.3.0_1.img\n"));
+}
+
+#[test]
+fn pinned_kernel_gracefully_falls_back_when_deleted_from_esp() {
+    let tmp = TempDir::new().unwrap();
+    let root = tmp.path();
+    setup_dual_kernel_system(root);
+
+    let cfg = SyncConfig {
+        root: root.to_path_buf(),
+        esp: root.join("boot"),
+        limine_conf: root.join("boot/limine.conf"),
+        max_entries: 10,
+        min_free_bytes: 1024 * 1024,
+        boot_prefix: "boot():".into(),
+        dry_run: false,
+        snapshots_override: Some(Vec::new()),
+        available_space_override: Some(128 * 1024 * 1024),
+        secure_boot: Some(false),
+        primary_kernel: None,
+    };
+
+    pin_kernel(&cfg, "6.18.68_1").unwrap();
+    assert_eq!(
+        resolve_primary_kernel(&cfg).unwrap().as_deref(),
+        Some("6.18.68_1")
+    );
+
+    // Simulate user removing/purging the pinned kernel from ESP.
+    fs::remove_file(root.join("boot/vmlinuz-6.18.68_1")).unwrap();
+
+    // sync_snapshots must NOT error or leave a dead entry — it falls back to 7.3.0_1.
+    let report = sync_snapshots(&cfg).unwrap();
+    assert_eq!(report.pinned_kernel.as_deref(), Some("6.18.68_1"));
+    assert_eq!(report.primary_kernel.as_deref(), Some("7.3.0_1"));
+    assert!(report.changed);
+
+    let limine = fs::read_to_string(root.join("boot/limine.conf")).unwrap();
+    assert!(limine.contains("    path: boot():/vmlinuz-7.3.0_1\n"));
+    assert!(limine.contains("    module_path: boot():/initramfs-7.3.0_1.img\n"));
+    assert!(!limine.contains("vmlinuz-6.18.68_1"));
+}
+
+#[test]
+fn kernel_conf_parsing_and_validation_rules() {
+    let tmp = TempDir::new().unwrap();
+    let root = tmp.path();
+
+    assert_eq!(read_pinned_kernel(root), None);
+
+    // Comments, blank lines, and `auto` return None.
+    fs::create_dir_all(root.join("etc/conchy")).unwrap();
+    fs::write(
+        root.join("etc/conchy/kernel.conf"),
+        "\n# comment\n  # indented comment\npinned_kernel = auto\n",
+    )
+    .unwrap();
+    assert_eq!(read_pinned_kernel(root), None);
+
+    // Invalid kernel versions are rejected by write_pinned_kernel.
+    for bad in [
+        "",
+        "auto",
+        "../evil",
+        "6.18/bad",
+        "6.18 bad",
+        "6.18\nbad",
+        "6.18\x00bad",
+    ] {
+        assert!(
+            write_pinned_kernel(root, Some(bad)).is_err(),
+            "expected '{bad:?}' to be rejected"
+        );
+    }
+
+    // Valid write & remove.
+    write_pinned_kernel(root, Some("6.18.68_1")).unwrap();
+    assert_eq!(read_pinned_kernel(root).as_deref(), Some("6.18.68_1"));
+    write_pinned_kernel(root, None).unwrap();
+    assert_eq!(read_pinned_kernel(root), None);
+    // Removing again when already absent is a no-op.
+    write_pinned_kernel(root, None).unwrap();
+}
+
+#[test]
+fn cli_pin_status_and_unpin_json_work() {
+    let tmp = TempDir::new().unwrap();
+    let root = tmp.path();
+    setup_dual_kernel_system(root);
+
+    let bin = env!("CARGO_BIN_EXE_conchy-snap-boot");
+    let esp = root.join("boot");
+    let limine_conf = root.join("boot/limine.conf");
+
+    let pin_out = Command::new(bin)
+        .args([
+            "pin",
+            "6.18.68_1",
+            "--root",
+            root.to_str().unwrap(),
+            "--esp",
+            esp.to_str().unwrap(),
+            "--limine-conf",
+            limine_conf.to_str().unwrap(),
+            "--json",
+        ])
+        .output()
+        .unwrap();
+    assert!(
+        pin_out.status.success(),
+        "stderr: {}",
+        String::from_utf8_lossy(&pin_out.stderr)
+    );
+    let pin_json: serde_json::Value = serde_json::from_slice(&pin_out.stdout).unwrap();
+    assert_eq!(pin_json["pinned_kernel"], "6.18.68_1");
+    assert_eq!(pin_json["primary_kernel"], "6.18.68_1");
+
+    let status_out = Command::new(bin)
+        .args([
+            "status",
+            "--root",
+            root.to_str().unwrap(),
+            "--esp",
+            esp.to_str().unwrap(),
+            "--limine-conf",
+            limine_conf.to_str().unwrap(),
+            "--json",
+        ])
+        .output()
+        .unwrap();
+    assert!(status_out.status.success());
+    let status_json: serde_json::Value = serde_json::from_slice(&status_out.stdout).unwrap();
+    assert_eq!(status_json["pinned_kernel"], "6.18.68_1");
+    assert_eq!(status_json["primary_kernel"], "6.18.68_1");
+
+    let unpin_out = Command::new(bin)
+        .args([
+            "unpin",
+            "--root",
+            root.to_str().unwrap(),
+            "--esp",
+            esp.to_str().unwrap(),
+            "--limine-conf",
+            limine_conf.to_str().unwrap(),
+            "--json",
+        ])
+        .output()
+        .unwrap();
+    assert!(unpin_out.status.success());
+    let unpin_json: serde_json::Value = serde_json::from_slice(&unpin_out.stdout).unwrap();
+    assert!(unpin_json.get("pinned_kernel").is_none());
+    assert_eq!(unpin_json["primary_kernel"], "7.3.0_1");
 }

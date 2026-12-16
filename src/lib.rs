@@ -13,6 +13,7 @@ use serde::{Deserialize, Serialize};
 
 pub const MANAGED_BEGIN: &str = "# BEGIN conchy-snap-boot";
 pub const MANAGED_END: &str = "# END conchy-snap-boot";
+pub const KERNEL_CONF_REL_PATH: &str = "etc/conchy/kernel.conf";
 pub const DEFAULT_MAX_ENTRIES: usize = 12;
 pub const DEFAULT_MIN_FREE_BYTES: u64 = 64 * 1024 * 1024;
 
@@ -86,8 +87,18 @@ pub struct SyncReport {
     pub limine_conf_blake2b: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub primary_kernel: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub pinned_kernel: Option<String>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub cleaned_broken_subvols: Vec<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct KernelStatus {
+    pub pinned_kernel: Option<String>,
+    pub primary_kernel: Option<String>,
+    pub installed_kernels: Vec<String>,
+    pub cached_kernels: Vec<String>,
 }
 
 #[derive(Debug, Clone)]
@@ -498,6 +509,257 @@ fn sanitize_limine_label(input: &str) -> String {
     }
 }
 
+fn validate_kernel_version(kver: &str) -> Result<()> {
+    if kver.is_empty() {
+        anyhow::bail!("kernel version must not be empty");
+    }
+    if kver.eq_ignore_ascii_case("auto") {
+        anyhow::bail!("kernel version 'auto' is reserved; use unpin to clear pinning");
+    }
+    if kver.contains('/') || kver.contains('\\') || kver.contains("..") {
+        anyhow::bail!("invalid kernel version '{kver}': path separators and '..' are forbidden");
+    }
+    if kver.chars().any(|c| c.is_whitespace() || c.is_control()) {
+        anyhow::bail!(
+            "invalid kernel version '{kver}': whitespace and control characters are forbidden"
+        );
+    }
+    Ok(())
+}
+
+/// Reads `pinned_kernel=<kver>` from `<root>/etc/conchy/kernel.conf`.
+/// Ignores `#` comments and blank lines; returns `None` if absent, empty, or `auto`.
+pub fn read_pinned_kernel(root: &Path) -> Option<String> {
+    let conf_path = root.join(KERNEL_CONF_REL_PATH);
+    let content = fs::read_to_string(conf_path).ok()?;
+    for line in content.lines() {
+        let trimmed = line.trim();
+        if trimmed.is_empty() || trimmed.starts_with('#') {
+            continue;
+        }
+        if let Some((key, val)) = trimmed.split_once('=')
+            && key.trim() == "pinned_kernel"
+        {
+            let v = val.trim();
+            if v.is_empty() || v.eq_ignore_ascii_case("auto") {
+                return None;
+            }
+            if validate_kernel_version(v).is_ok() {
+                return Some(v.to_string());
+            }
+            return None;
+        }
+    }
+    None
+}
+
+/// Writes or removes `<root>/etc/conchy/kernel.conf`.
+/// When `kver` is `Some(v)`, validates `v` and writes `pinned_kernel=<v>`.
+/// When `kver` is `None`, removes `<root>/etc/conchy/kernel.conf` if present.
+pub fn write_pinned_kernel(root: &Path, kver: Option<&str>) -> Result<()> {
+    let conf_path = root.join(KERNEL_CONF_REL_PATH);
+    match kver {
+        Some(ver) => {
+            validate_kernel_version(ver)?;
+            if let Some(parent) = conf_path.parent() {
+                fs::create_dir_all(parent)
+                    .with_context(|| format!("failed to create {}", parent.display()))?;
+            }
+            let content = format!("# Managed by conchy-snap-boot / ;kernel\npinned_kernel={ver}\n");
+            fs::write(&conf_path, content)
+                .with_context(|| format!("failed to write {}", conf_path.display()))?;
+        }
+        None => match fs::remove_file(&conf_path) {
+            Ok(()) => {}
+            Err(err) if err.kind() == std::io::ErrorKind::NotFound => {}
+            Err(err) => {
+                return Err(err)
+                    .with_context(|| format!("failed to remove {}", conf_path.display()));
+            }
+        },
+    }
+    Ok(())
+}
+
+fn scan_host_and_dedup_kernels(
+    cfg: &SyncConfig,
+) -> (BTreeMap<String, KernelPair>, BTreeMap<String, KernelPair>) {
+    let host_boot = cfg.root.join("boot");
+    let mut host_kernels = scan_boot_kernels(&cfg.esp);
+    if host_kernels.is_empty() && cfg.esp != host_boot {
+        host_kernels = scan_boot_kernels(&host_boot);
+    }
+    let kernels_dir = cfg.esp.join("conchy-kernels");
+    let dedup_kernels = scan_dedup_kernels(&kernels_dir);
+    (host_kernels, dedup_kernels)
+}
+
+fn restore_cached_kernel_to_esp(
+    esp: &Path,
+    kver: &str,
+    pair: &KernelPair,
+    dry_run: bool,
+    host_kernels: &mut BTreeMap<String, KernelPair>,
+) -> Result<()> {
+    let dst_vmlinuz = esp.join(format!("vmlinuz-{kver}"));
+    let dst_initramfs = esp.join(format!("initramfs-{kver}.img"));
+    if !dry_run {
+        if !dst_vmlinuz.exists() {
+            fs::copy(&pair.vmlinuz, &dst_vmlinuz).with_context(|| {
+                format!(
+                    "failed to restore {} -> {}",
+                    pair.vmlinuz.display(),
+                    dst_vmlinuz.display()
+                )
+            })?;
+        }
+        if !dst_initramfs.exists() {
+            fs::copy(&pair.initramfs, &dst_initramfs).with_context(|| {
+                format!(
+                    "failed to restore {} -> {}",
+                    pair.initramfs.display(),
+                    dst_initramfs.display()
+                )
+            })?;
+        }
+    }
+    host_kernels.insert(
+        kver.to_string(),
+        KernelPair {
+            kver: kver.to_string(),
+            vmlinuz: dst_vmlinuz,
+            initramfs: dst_initramfs,
+        },
+    );
+    Ok(())
+}
+
+fn resolve_primary_kernel_with_maps(
+    cfg: &SyncConfig,
+    pinned_kernel: Option<&str>,
+    host_kernels: &mut BTreeMap<String, KernelPair>,
+    dedup_kernels: &BTreeMap<String, KernelPair>,
+) -> Result<Option<String>> {
+    let kernels_dir = cfg.esp.join("conchy-kernels");
+
+    // Priority 1: explicit override (e.g. `--primary-kernel` from snapshot rollback).
+    if let Some(ref requested) = cfg.primary_kernel {
+        if host_kernels.contains_key(requested) {
+            return Ok(Some(requested.clone()));
+        }
+        if let Some(pair) = dedup_kernels.get(requested) {
+            restore_cached_kernel_to_esp(&cfg.esp, requested, pair, cfg.dry_run, host_kernels)?;
+            return Ok(Some(requested.clone()));
+        }
+        anyhow::bail!(
+            "requested primary kernel '{requested}' not found in {} or {}",
+            cfg.esp.display(),
+            kernels_dir.display()
+        );
+    }
+
+    // Priority 2: persistent user-pinned kernel from `<root>/etc/conchy/kernel.conf`.
+    if let Some(pinned) = pinned_kernel {
+        if host_kernels.contains_key(pinned) {
+            return Ok(Some(pinned.to_string()));
+        }
+        if let Some(pair) = dedup_kernels.get(pinned) {
+            restore_cached_kernel_to_esp(&cfg.esp, pinned, pair, cfg.dry_run, host_kernels)?;
+            return Ok(Some(pinned.to_string()));
+        }
+        let fallback = latest_kernel_pair(host_kernels).map(|p| p.kver.clone());
+        eprintln!(
+            "conchy-snap-boot: warning: pinned kernel '{pinned}' not found in {} or {}; falling back to {}",
+            cfg.esp.display(),
+            kernels_dir.display(),
+            fallback.as_deref().unwrap_or("none")
+        );
+        return Ok(fallback);
+    }
+
+    // Priority 3: latest installed kernel on the ESP (version-aware sort).
+    Ok(latest_kernel_pair(host_kernels).map(|p| p.kver.clone()))
+}
+
+/// Resolves the primary kernel version using the priority order:
+/// 1. Explicit `cfg.primary_kernel` override.
+/// 2. Persistent `pinned_kernel` in `<root>/etc/conchy/kernel.conf` (if available on ESP or cache;
+///    gracefully falls back to Priority 3 if missing).
+/// 3. Latest installed kernel on the ESP (version-aware sort).
+pub fn resolve_primary_kernel(cfg: &SyncConfig) -> Result<Option<String>> {
+    let pinned = read_pinned_kernel(&cfg.root);
+    let (mut host_kernels, dedup_kernels) = scan_host_and_dedup_kernels(cfg);
+    resolve_primary_kernel_with_maps(cfg, pinned.as_deref(), &mut host_kernels, &dedup_kernels)
+}
+
+/// Pins the primary boot kernel to `kver` in `<root>/etc/conchy/kernel.conf` and syncs Limine.
+pub fn pin_kernel(cfg: &SyncConfig, kver: &str) -> Result<SyncReport> {
+    validate_kernel_version(kver)?;
+    let (host_kernels, dedup_kernels) = scan_host_and_dedup_kernels(cfg);
+    let kernels_dir = cfg.esp.join("conchy-kernels");
+    if !host_kernels.contains_key(kver) && !dedup_kernels.contains_key(kver) {
+        anyhow::bail!(
+            "kernel '{kver}' not found in {} or {}",
+            cfg.esp.display(),
+            kernels_dir.display()
+        );
+    }
+    if !cfg.dry_run {
+        write_pinned_kernel(&cfg.root, Some(kver))?;
+        sync_snapshots(cfg)
+    } else {
+        let mut dry_cfg = cfg.clone();
+        dry_cfg.primary_kernel = Some(kver.to_string());
+        let mut report = sync_snapshots(&dry_cfg)?;
+        report.pinned_kernel = Some(kver.to_string());
+        Ok(report)
+    }
+}
+
+/// Removes persistent kernel pinning (`<root>/etc/conchy/kernel.conf`) and syncs Limine
+/// back to the latest installed kernel.
+pub fn unpin_kernel(cfg: &SyncConfig) -> Result<SyncReport> {
+    if !cfg.dry_run {
+        write_pinned_kernel(&cfg.root, None)?;
+        sync_snapshots(cfg)
+    } else {
+        let mut dry_cfg = cfg.clone();
+        let (host_kernels, _) = scan_host_and_dedup_kernels(cfg);
+        dry_cfg.primary_kernel = latest_kernel_pair(&host_kernels).map(|p| p.kver.clone());
+        let mut report = sync_snapshots(&dry_cfg)?;
+        report.pinned_kernel = None;
+        Ok(report)
+    }
+}
+
+/// Inspects current kernel pinning, resolved primary kernel, and available kernels.
+pub fn kernel_status(cfg: &SyncConfig) -> Result<KernelStatus> {
+    let mut read_only_cfg = cfg.clone();
+    read_only_cfg.dry_run = true;
+    let pinned_kernel = read_pinned_kernel(&read_only_cfg.root);
+    let (mut host_kernels, dedup_kernels) = scan_host_and_dedup_kernels(&read_only_cfg);
+
+    let mut installed_kernels: Vec<String> = host_kernels.keys().cloned().collect();
+    installed_kernels.sort_by(|a, b| compare_kernel_versions(b, a));
+
+    let mut cached_kernels: Vec<String> = dedup_kernels.keys().cloned().collect();
+    cached_kernels.sort_by(|a, b| compare_kernel_versions(b, a));
+
+    let primary_kernel = resolve_primary_kernel_with_maps(
+        &read_only_cfg,
+        pinned_kernel.as_deref(),
+        &mut host_kernels,
+        &dedup_kernels,
+    )?;
+
+    Ok(KernelStatus {
+        pinned_kernel,
+        primary_kernel,
+        installed_kernels,
+        cached_kernels,
+    })
+}
+
 /// Synchronizes Limine snapshot boot entries and deduplicated kernels on the ESP.
 pub fn sync_snapshots(cfg: &SyncConfig) -> Result<SyncReport> {
     let existing_conf = if cfg.limine_conf.exists() {
@@ -518,59 +780,16 @@ pub fn sync_snapshots(cfg: &SyncConfig) -> Result<SyncReport> {
         None => discover_snapshots(&cfg.root)?,
     };
 
-    let host_boot = cfg.root.join("boot");
-    let mut host_kernels = scan_boot_kernels(&host_boot);
-    if host_kernels.is_empty() && cfg.esp != host_boot {
-        host_kernels = scan_boot_kernels(&cfg.esp);
-    }
+    let (mut host_kernels, dedup_kernels) = scan_host_and_dedup_kernels(cfg);
     let kernels_dir = cfg.esp.join("conchy-kernels");
-    let dedup_kernels = scan_dedup_kernels(&kernels_dir);
+    let pinned_kernel = read_pinned_kernel(&cfg.root);
 
-    let selected_primary_kernel = if let Some(ref requested) = cfg.primary_kernel {
-        if host_kernels.contains_key(requested) {
-            Some(requested.clone())
-        } else if let Some(pair) = dedup_kernels.get(requested) {
-            let dst_vmlinuz = cfg.esp.join(format!("vmlinuz-{requested}"));
-            let dst_initramfs = cfg.esp.join(format!("initramfs-{requested}.img"));
-            if !cfg.dry_run {
-                if !dst_vmlinuz.exists() {
-                    fs::copy(&pair.vmlinuz, &dst_vmlinuz).with_context(|| {
-                        format!(
-                            "failed to restore {} -> {}",
-                            pair.vmlinuz.display(),
-                            dst_vmlinuz.display()
-                        )
-                    })?;
-                }
-                if !dst_initramfs.exists() {
-                    fs::copy(&pair.initramfs, &dst_initramfs).with_context(|| {
-                        format!(
-                            "failed to restore {} -> {}",
-                            pair.initramfs.display(),
-                            dst_initramfs.display()
-                        )
-                    })?;
-                }
-            }
-            host_kernels.insert(
-                requested.clone(),
-                KernelPair {
-                    kver: requested.clone(),
-                    vmlinuz: dst_vmlinuz,
-                    initramfs: dst_initramfs,
-                },
-            );
-            Some(requested.clone())
-        } else {
-            anyhow::bail!(
-                "requested primary kernel '{requested}' not found in {} or {}",
-                host_boot.display(),
-                kernels_dir.display()
-            );
-        }
-    } else {
-        latest_kernel_pair(&host_kernels).map(|p| p.kver.clone())
-    };
+    let selected_primary_kernel = resolve_primary_kernel_with_maps(
+        cfg,
+        pinned_kernel.as_deref(),
+        &mut host_kernels,
+        &dedup_kernels,
+    )?;
 
     if let Some(ref kver) = selected_primary_kernel {
         user_conf = update_primary_entry(&user_conf, kver, &cfg.boot_prefix);
@@ -732,6 +951,7 @@ pub fn sync_snapshots(cfg: &SyncConfig) -> Result<SyncReport> {
         secure_boot_signed,
         limine_conf_blake2b,
         primary_kernel: selected_primary_kernel,
+        pinned_kernel,
         cleaned_broken_subvols,
     })
 }
